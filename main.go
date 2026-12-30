@@ -112,10 +112,9 @@ func main() {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		method := r.Method
-		targetForLog := targetRawFromRequest(r)
 
 		if *authToken != "" && r.Header.Get("X-Fwd-Authorization") != *authToken {
-			logHTTPError(errLogger, method, targetForLog, http.StatusUnauthorized)
+			logHTTPError(errLogger, method, http.StatusUnauthorized)
 			http.Error(w, "fwd-proxy request unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -126,29 +125,28 @@ func main() {
 			r.Method != http.MethodPatch &&
 			r.Method != http.MethodDelete &&
 			r.Method != http.MethodHead {
-			logHTTPError(errLogger, method, targetForLog, http.StatusMethodNotAllowed)
+			logHTTPError(errLogger, method, http.StatusMethodNotAllowed)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 
 		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 
-		targetRaw := strings.TrimSpace(targetForLog)
+		targetRaw := targetRawFromRequest(r)
 		if targetRaw == "" {
-			logHTTPError(errLogger, method, targetForLog, http.StatusBadRequest)
+			logHTTPError(errLogger, method, http.StatusBadRequest)
 			http.Error(w, "missing target url", http.StatusBadRequest)
 			return
 		}
 
 		targetURL, err := url.Parse(targetRaw)
 		if err != nil {
-			logHTTPError(errLogger, method, targetForLog, http.StatusBadRequest)
+			logHTTPError(errLogger, method, http.StatusBadRequest)
 			http.Error(w, "invalid target url", http.StatusBadRequest)
 			return
 		}
 		if err := validateTargetURL(targetURL); err != nil {
-			targetForLog = targetURL.String()
-			logHTTPError(errLogger, method, targetForLog, http.StatusForbidden)
+			logHTTPError(errLogger, method, http.StatusForbidden)
 			http.Error(w, "blocked target: "+err.Error(), http.StatusForbidden)
 			return
 		}
@@ -160,8 +158,7 @@ func main() {
 
 		upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), body)
 		if err != nil {
-			targetForLog = targetURL.String()
-			logHTTPError(errLogger, method, targetForLog, http.StatusBadGateway)
+			logHTTPError(errLogger, method, http.StatusBadGateway)
 			http.Error(w, "failed to build upstream request", http.StatusBadGateway)
 			return
 		}
@@ -174,8 +171,7 @@ func main() {
 
 		resp, err := client.Do(upReq)
 		if err != nil {
-			targetForLog = targetURL.String()
-			logHTTPError(errLogger, method, targetForLog, http.StatusBadGateway)
+			logHTTPError(errLogger, method, http.StatusBadGateway)
 			http.Error(w, "upstream request failed", http.StatusBadGateway)
 			return
 		}
@@ -186,11 +182,11 @@ func main() {
 		w.WriteHeader(resp.StatusCode)
 
 		if _, err := io.Copy(w, resp.Body); err != nil {
-			logger.Printf("response copy error method=%s target=%q err=%v dur=%s", r.Method, targetURL.String(), err, time.Since(start))
+			logger.Printf("response copy error method=%s status=%d dur=%s", method, resp.StatusCode, time.Since(start))
 			return
 		}
 
-		logger.Printf("ok method=%s target=%q status=%d dur=%s", r.Method, targetURL.String(), resp.StatusCode, time.Since(start))
+		logger.Printf("ok method=%s status=%d dur=%s", method, resp.StatusCode, time.Since(start))
 	})
 
 	srv := &http.Server{
@@ -203,16 +199,12 @@ func main() {
 	log.Fatal(srv.ListenAndServe())
 }
 
-func logHTTPError(errLogger *log.Logger, method, target string, status int) {
-	if target == "" {
-		target = "-"
-	}
+func logHTTPError(errLogger *log.Logger, method string, status int) {
 	now := time.Now().UTC()
 	errLogger.Printf(
-		"%s [proxy] ERR method=%s target=%q status=%d",
+		"%s [proxy] ERR method=%s status=%d",
 		now.Format(time.RFC3339Nano),
 		method,
-		target,
 		status,
 	)
 }
@@ -336,7 +328,7 @@ func removeHopByHop(h http.Header) {
 func loggingMiddleware(logger *log.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if slices.Contains([]string{"CONNECT", "TRACE", "OPTIONS"}, r.Method) {
-			logHTTPError(logger, r.Method, targetRawFromRequest(r), http.StatusMethodNotAllowed)
+			logHTTPError(logger, r.Method, http.StatusMethodNotAllowed)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
