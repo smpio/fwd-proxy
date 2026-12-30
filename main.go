@@ -112,7 +112,8 @@ func main() {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		method := r.Method
-		targetForLog := targetRawFromRequest(r)
+		targetRaw := targetRawFromRequest(r)
+		targetForLog := redactTargetURL(targetRaw)
 
 		if *authToken != "" && r.Header.Get("X-Fwd-Authorization") != *authToken {
 			logHTTPError(errLogger, method, targetForLog, http.StatusUnauthorized)
@@ -133,7 +134,6 @@ func main() {
 
 		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 
-		targetRaw := strings.TrimSpace(targetForLog)
 		if targetRaw == "" {
 			logHTTPError(errLogger, method, targetForLog, http.StatusBadRequest)
 			http.Error(w, "missing target url", http.StatusBadRequest)
@@ -147,7 +147,6 @@ func main() {
 			return
 		}
 		if err := validateTargetURL(targetURL); err != nil {
-			targetForLog = targetURL.String()
 			logHTTPError(errLogger, method, targetForLog, http.StatusForbidden)
 			http.Error(w, "blocked target: "+err.Error(), http.StatusForbidden)
 			return
@@ -160,7 +159,6 @@ func main() {
 
 		upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), body)
 		if err != nil {
-			targetForLog = targetURL.String()
 			logHTTPError(errLogger, method, targetForLog, http.StatusBadGateway)
 			http.Error(w, "failed to build upstream request", http.StatusBadGateway)
 			return
@@ -174,7 +172,6 @@ func main() {
 
 		resp, err := client.Do(upReq)
 		if err != nil {
-			targetForLog = targetURL.String()
 			logHTTPError(errLogger, method, targetForLog, http.StatusBadGateway)
 			http.Error(w, "upstream request failed", http.StatusBadGateway)
 			return
@@ -186,11 +183,11 @@ func main() {
 		w.WriteHeader(resp.StatusCode)
 
 		if _, err := io.Copy(w, resp.Body); err != nil {
-			logger.Printf("response copy error method=%s target=%q err=%v dur=%s", r.Method, targetURL.String(), err, time.Since(start))
+			logger.Printf("response copy error method=%s target=%q status=%d dur=%s", method, targetForLog, resp.StatusCode, time.Since(start))
 			return
 		}
 
-		logger.Printf("ok method=%s target=%q status=%d dur=%s", r.Method, targetURL.String(), resp.StatusCode, time.Since(start))
+		logger.Printf("ok method=%s target=%q status=%d dur=%s", method, targetForLog, resp.StatusCode, time.Since(start))
 	})
 
 	srv := &http.Server{
@@ -204,9 +201,6 @@ func main() {
 }
 
 func logHTTPError(errLogger *log.Logger, method, target string, status int) {
-	if target == "" {
-		target = "-"
-	}
 	now := time.Now().UTC()
 	errLogger.Printf(
 		"%s [proxy] ERR method=%s target=%q status=%d",
@@ -223,6 +217,36 @@ func targetRawFromRequest(r *http.Request) string {
 		targetRaw = strings.TrimSpace(r.Header.Get("X-Target-URL"))
 	}
 	return targetRaw
+}
+
+// Keep the destination origin. Path segments and query strings can carry credentials.
+func redactTargetURL(raw string) string {
+	if raw == "" {
+		return "-"
+	}
+
+	const redacted = "REDACTED"
+	target, err := url.Parse(raw)
+	if err != nil || target.Hostname() == "" || (target.Scheme != "http" && target.Scheme != "https") {
+		return redacted
+	}
+
+	safe := url.URL{Scheme: target.Scheme, Host: target.Host}
+	if target.User != nil {
+		safe.User = url.User(redacted)
+	}
+	if target.Path == "/" {
+		safe.Path = "/"
+	} else if target.Path != "" {
+		safe.Path = "/" + redacted
+	}
+	if target.RawQuery != "" || target.ForceQuery {
+		safe.RawQuery = redacted
+	}
+	if target.Fragment != "" {
+		safe.Fragment = redacted
+	}
+	return safe.String()
 }
 
 func validateTargetURL(u *url.URL) error {
@@ -336,7 +360,7 @@ func removeHopByHop(h http.Header) {
 func loggingMiddleware(logger *log.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if slices.Contains([]string{"CONNECT", "TRACE", "OPTIONS"}, r.Method) {
-			logHTTPError(logger, r.Method, targetRawFromRequest(r), http.StatusMethodNotAllowed)
+			logHTTPError(logger, r.Method, redactTargetURL(targetRawFromRequest(r)), http.StatusMethodNotAllowed)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
