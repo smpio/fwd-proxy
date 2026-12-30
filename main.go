@@ -112,9 +112,11 @@ func main() {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		method := r.Method
+		targetRaw := targetRawFromRequest(r)
+		targetForLog := redactTargetURL(targetRaw)
 
 		if *authToken != "" && r.Header.Get("X-Fwd-Authorization") != *authToken {
-			logHTTPError(errLogger, method, http.StatusUnauthorized)
+			logHTTPError(errLogger, method, targetForLog, http.StatusUnauthorized)
 			http.Error(w, "fwd-proxy request unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -125,28 +127,27 @@ func main() {
 			r.Method != http.MethodPatch &&
 			r.Method != http.MethodDelete &&
 			r.Method != http.MethodHead {
-			logHTTPError(errLogger, method, http.StatusMethodNotAllowed)
+			logHTTPError(errLogger, method, targetForLog, http.StatusMethodNotAllowed)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 
 		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 
-		targetRaw := targetRawFromRequest(r)
 		if targetRaw == "" {
-			logHTTPError(errLogger, method, http.StatusBadRequest)
+			logHTTPError(errLogger, method, targetForLog, http.StatusBadRequest)
 			http.Error(w, "missing target url", http.StatusBadRequest)
 			return
 		}
 
 		targetURL, err := url.Parse(targetRaw)
 		if err != nil {
-			logHTTPError(errLogger, method, http.StatusBadRequest)
+			logHTTPError(errLogger, method, targetForLog, http.StatusBadRequest)
 			http.Error(w, "invalid target url", http.StatusBadRequest)
 			return
 		}
 		if err := validateTargetURL(targetURL); err != nil {
-			logHTTPError(errLogger, method, http.StatusForbidden)
+			logHTTPError(errLogger, method, targetForLog, http.StatusForbidden)
 			http.Error(w, "blocked target: "+err.Error(), http.StatusForbidden)
 			return
 		}
@@ -158,7 +159,7 @@ func main() {
 
 		upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), body)
 		if err != nil {
-			logHTTPError(errLogger, method, http.StatusBadGateway)
+			logHTTPError(errLogger, method, targetForLog, http.StatusBadGateway)
 			http.Error(w, "failed to build upstream request", http.StatusBadGateway)
 			return
 		}
@@ -171,7 +172,7 @@ func main() {
 
 		resp, err := client.Do(upReq)
 		if err != nil {
-			logHTTPError(errLogger, method, http.StatusBadGateway)
+			logHTTPError(errLogger, method, targetForLog, http.StatusBadGateway)
 			http.Error(w, "upstream request failed", http.StatusBadGateway)
 			return
 		}
@@ -182,11 +183,11 @@ func main() {
 		w.WriteHeader(resp.StatusCode)
 
 		if _, err := io.Copy(w, resp.Body); err != nil {
-			logger.Printf("response copy error method=%s status=%d dur=%s", method, resp.StatusCode, time.Since(start))
+			logger.Printf("response copy error method=%s target=%q status=%d dur=%s", method, targetForLog, resp.StatusCode, time.Since(start))
 			return
 		}
 
-		logger.Printf("ok method=%s status=%d dur=%s", method, resp.StatusCode, time.Since(start))
+		logger.Printf("ok method=%s target=%q status=%d dur=%s", method, targetForLog, resp.StatusCode, time.Since(start))
 	})
 
 	srv := &http.Server{
@@ -199,12 +200,13 @@ func main() {
 	log.Fatal(srv.ListenAndServe())
 }
 
-func logHTTPError(errLogger *log.Logger, method string, status int) {
+func logHTTPError(errLogger *log.Logger, method, target string, status int) {
 	now := time.Now().UTC()
 	errLogger.Printf(
-		"%s [proxy] ERR method=%s status=%d",
+		"%s [proxy] ERR method=%s target=%q status=%d",
 		now.Format(time.RFC3339Nano),
 		method,
+		target,
 		status,
 	)
 }
@@ -215,6 +217,36 @@ func targetRawFromRequest(r *http.Request) string {
 		targetRaw = strings.TrimSpace(r.Header.Get("X-Target-URL"))
 	}
 	return targetRaw
+}
+
+// Keep the destination origin. Path segments and query strings can carry credentials.
+func redactTargetURL(raw string) string {
+	if raw == "" {
+		return "-"
+	}
+
+	const redacted = "REDACTED"
+	target, err := url.Parse(raw)
+	if err != nil || target.Hostname() == "" || (target.Scheme != "http" && target.Scheme != "https") {
+		return redacted
+	}
+
+	safe := url.URL{Scheme: target.Scheme, Host: target.Host}
+	if target.User != nil {
+		safe.User = url.User(redacted)
+	}
+	if target.Path == "/" {
+		safe.Path = "/"
+	} else if target.Path != "" {
+		safe.Path = "/" + redacted
+	}
+	if target.RawQuery != "" || target.ForceQuery {
+		safe.RawQuery = redacted
+	}
+	if target.Fragment != "" {
+		safe.Fragment = redacted
+	}
+	return safe.String()
 }
 
 func validateTargetURL(u *url.URL) error {
@@ -328,7 +360,7 @@ func removeHopByHop(h http.Header) {
 func loggingMiddleware(logger *log.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if slices.Contains([]string{"CONNECT", "TRACE", "OPTIONS"}, r.Method) {
-			logHTTPError(logger, r.Method, http.StatusMethodNotAllowed)
+			logHTTPError(logger, r.Method, redactTargetURL(targetRawFromRequest(r)), http.StatusMethodNotAllowed)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
